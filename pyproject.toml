@@ -64,6 +64,12 @@ dev = [
     "jsonschema>=4.0.0,<5.0",
 ]
 
+# `uv run` syncs the `dev` dependency group by default, but not extras. Point the
+# group at the existing `dev` extra so `uv run pytest` (as the Makefile does)
+# works without `--extra dev`, and without duplicating the pin list.
+[dependency-groups]
+dev = ["aegisaudit[dev]"]
+
 [project.scripts]
 aegis = "aegisaudit.cli:app"
 
