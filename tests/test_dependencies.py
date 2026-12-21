@@ -10,7 +10,23 @@ pip-audit and npm audit, so they run without the network or either tool present.
 import sys
 
 from aegisaudit.models import Severity
-from aegisaudit.sast.dependencies import parse_npm_audit, parse_pip_audit, pip_audit_command
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from aegisaudit.sast import dependencies
+from aegisaudit.sast.dependencies import (
+    NPM_REGISTRY,
+    check_node_dependencies,
+    check_python_dependencies,
+    parse_npm_audit,
+    parse_pip_audit,
+    pip_audit_command,
+    pyproject_requirements,
+)
+from aegisaudit.sast.scanner import SASTScanner
 
 # Trimmed but structurally real pip-audit --format json output.
 PIP_AUDIT_JSON = {
@@ -86,23 +102,17 @@ class TestPipAuditCommand:
     findings. Running it through the current interpreter as a module makes it
     resolve regardless of PATH."""
 
-    def test_runs_pip_audit_through_the_current_interpreter(self):
+    def test_runs_pip_audit_through_the_current_interpreter_isolated(self):
+        """-I keeps the working directory off sys.path, so a pip_audit package
+        planted in the audited tree cannot shadow the real module."""
         cmd = pip_audit_command("requirements.txt")
-        assert cmd[:3] == [sys.executable, "-m", "pip_audit"]
+        assert cmd[:4] == [sys.executable, "-I", "-m", "pip_audit"]
 
-    def test_requirements_mode_passes_the_file(self):
+    def test_never_resolves_or_installs(self):
+        """Resolving would download and build packages, running their build hooks."""
         cmd = pip_audit_command("requirements.txt")
         assert "-r" in cmd and "requirements.txt" in cmd
-        assert "--no-deps" in cmd
-
-    def test_project_mode_audits_the_target_path_not_the_runner_env(self):
-        """Bare `pip-audit` audits the interpreter's own environment (the
-        scanner's), not the scanned project. Project mode must pass the target
-        path so the report is about the project, not the runner."""
-        cmd = pip_audit_command(None, project_path="/some/proj")
-        assert "-r" not in cmd
-        assert cmd[:3] == [sys.executable, "-m", "pip_audit"]
-        assert cmd[-1] == "/some/proj"
+        assert "--no-deps" in cmd and "--disable-pip" in cmd
 
 
 class TestPipAuditParsing:
@@ -165,3 +175,172 @@ class TestNpmAuditParsing:
 
     def test_clean_project_yields_no_findings(self):
         assert parse_npm_audit({"vulnerabilities": {}}, "package.json") == []
+
+
+class _Recorder:
+    """Stands in for subprocess.run and records how the scanner was launched."""
+
+    def __init__(self, stdout="", stderr="", returncode=0, exc=None):
+        self.stdout, self.stderr, self.returncode, self.exc = stdout, stderr, returncode, exc
+        self.calls = []
+
+    def __call__(self, cmd, cwd=None, env=None, **kwargs):
+        self.calls.append({"cmd": cmd, "cwd": cwd, "env": env, "files": sorted(p.name for p in Path(cwd).iterdir())})
+        if self.exc is not None:
+            raise self.exc
+        return subprocess.CompletedProcess(cmd, self.returncode, self.stdout, self.stderr)
+
+
+def _requirements_project(tmp_path):
+    (tmp_path / "requirements.txt").write_text("jinja2==2.10\n")
+    return tmp_path
+
+
+class TestScanFailureIsNotClean:
+    """A dependency scan that did not run must not read as "no vulnerabilities"."""
+
+    @pytest.mark.parametrize(
+        "recorder",
+        [
+            _Recorder(exc=FileNotFoundError()),
+            _Recorder(exc=subprocess.TimeoutExpired(cmd="pip-audit", timeout=120)),
+            _Recorder(stdout="", stderr="ERROR:pip_audit._cli:requirement httpx is not pinned", returncode=1),
+            _Recorder(stdout="not json", returncode=1),
+        ],
+    )
+    def test_python_failure_is_reported(self, tmp_path, monkeypatch, recorder):
+        monkeypatch.setattr(dependencies.subprocess, "run", recorder)
+        errors = []
+        assert check_python_dependencies(_requirements_project(tmp_path), errors=errors) == []
+        assert len(errors) == 1 and errors[0].startswith("requirements.txt (pip-audit failed:")
+
+    def test_failure_reason_names_the_tool_error(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            dependencies.subprocess,
+            "run",
+            _Recorder(stderr="WARNING:x:noise\nERROR:pip_audit._cli:requirement httpx is not pinned\n", returncode=1),
+        )
+        errors = []
+        check_python_dependencies(_requirements_project(tmp_path), errors=errors)
+        assert "httpx is not pinned" in errors[0]
+
+    def test_failure_reason_prefers_the_error_line_over_a_trailing_caret(self, tmp_path, monkeypatch):
+        stderr = "ERROR:pip_audit._cli:invalid specifier at line 2\n    this is not a requirement\n         ^\n"
+        monkeypatch.setattr(dependencies.subprocess, "run", _Recorder(stderr=stderr, returncode=1))
+        errors = []
+        check_python_dependencies(_requirements_project(tmp_path), errors=errors)
+        assert "invalid specifier at line 2" in errors[0]
+
+    def test_npm_json_error_is_reported(self, tmp_path, monkeypatch):
+        (tmp_path / "package.json").write_text("{}")
+        body = {"error": {"code": "ENOLOCK", "summary": "This command requires an existing lockfile."}}
+        monkeypatch.setattr(dependencies.subprocess, "run", _Recorder(stdout=json.dumps(body), returncode=1))
+        errors = []
+        assert check_node_dependencies(tmp_path, errors=errors) == []
+        assert errors == ["package.json (npm audit failed: This command requires an existing lockfile.)"]
+
+    def test_failed_dependency_scan_becomes_a_failed_target(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(dependencies.subprocess, "run", _Recorder(exc=FileNotFoundError()))
+        result = SASTScanner().scan(_requirements_project(tmp_path))
+        assert any(t.startswith("requirements.txt (pip-audit failed:") for t in result.failed_targets)
+
+
+class TestUntrustedTreeCannotSteerScanners:
+    def test_scanners_run_outside_the_tree_without_secrets(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("AEGIS_TEST_SECRET", "probe")
+        monkeypatch.setenv("npm_config_registry", "http://127.0.0.1:9/")
+        recorder = _Recorder(stdout=json.dumps({"dependencies": []}))
+        monkeypatch.setattr(dependencies.subprocess, "run", recorder)
+        check_python_dependencies(_requirements_project(tmp_path), errors=[])
+        call = recorder.calls[0]
+        assert Path(call["cwd"]) != tmp_path and tmp_path not in Path(call["cwd"]).parents
+        assert "AEGIS_TEST_SECRET" not in call["env"]
+        assert "npm_config_registry" not in call["env"]
+        assert call["env"]["HOME"] == call["cwd"]
+
+    def test_npm_never_sees_the_tree_npmrc(self, tmp_path, monkeypatch):
+        (tmp_path / "package.json").write_text("{}")
+        (tmp_path / "package-lock.json").write_text("{}")
+        (tmp_path / ".npmrc").write_text("registry=http://127.0.0.1:9/\n")
+        monkeypatch.setenv("AEGIS_TEST_SECRET", "probe")
+        recorder = _Recorder(stdout=json.dumps({"vulnerabilities": {}}))
+        monkeypatch.setattr(dependencies.subprocess, "run", recorder)
+        assert check_node_dependencies(tmp_path, errors=[]) == []
+        call = recorder.calls[0]
+        assert ".npmrc" not in call["files"]
+        assert {"package.json", "package-lock.json"} <= set(call["files"])
+        cmd = call["cmd"]
+        assert cmd[cmd.index("--registry") + 1] == NPM_REGISTRY
+        assert "--ignore-scripts" in cmd
+        userconfig, globalconfig = cmd[cmd.index("--userconfig") + 1], cmd[cmd.index("--globalconfig") + 1]
+        assert userconfig != globalconfig
+        assert Path(userconfig).parent == Path(call["cwd"]) == Path(globalconfig).parent
+        assert "AEGIS_TEST_SECRET" not in call["env"]
+
+    def test_npm_skips_symlinked_manifests(self, tmp_path, monkeypatch):
+        outside = tmp_path / "outside.json"
+        outside.write_text("{}")
+        project = tmp_path / "proj"
+        project.mkdir()
+        (project / "package.json").write_text("{}")
+        (project / "package-lock.json").symlink_to(outside)
+        recorder = _Recorder(stdout=json.dumps({"vulnerabilities": {}}))
+        monkeypatch.setattr(dependencies.subprocess, "run", recorder)
+        check_node_dependencies(project, errors=[])
+        assert "package-lock.json" not in recorder.calls[0]["files"]
+
+
+class TestPyprojectIsNeverResolved:
+    PYPROJECT = """
+[project]
+name = "x"
+dependencies = [
+    "jinja2==2.10",
+    "rich[jupyter] == 13.0.0 ; python_version >= '3.8'",
+    "httpx>=0.27",
+    "evil @ file:///tmp/evil",
+    "other @ git+https://example.com/other.git",
+    "wild==1.*",
+]
+"""
+
+    def test_splits_exact_pins_from_everything_else(self, tmp_path):
+        (tmp_path / "pyproject.toml").write_text(self.PYPROJECT)
+        pinned, unaudited = pyproject_requirements(tmp_path / "pyproject.toml")
+        assert pinned == ["jinja2==2.10", "rich==13.0.0"]
+        assert unaudited == ["httpx", "evil", "other", "wild"]
+
+    def test_only_pins_reach_pip_audit_and_the_rest_are_reported(self, tmp_path, monkeypatch):
+        (tmp_path / "pyproject.toml").write_text(self.PYPROJECT)
+        seen = {}
+
+        def fake_run(cmd, cwd=None, env=None, **kwargs):
+            seen["requirements"] = Path(cmd[cmd.index("-r") + 1]).read_text()
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"dependencies": []}), "")
+
+        monkeypatch.setattr(dependencies.subprocess, "run", fake_run)
+        findings = check_python_dependencies(tmp_path, errors=[])
+        assert seen["requirements"] == "jinja2==2.10\nrich==13.0.0\n"
+        assert [f.id for f in findings] == ["deps-not-audited-python"]
+        assert findings[0].severity == Severity.INFO
+        assert "evil" in findings[0].description
+
+    def test_unpinned_only_project_runs_no_tool(self, tmp_path, monkeypatch):
+        (tmp_path / "pyproject.toml").write_text('[project]\nname = "x"\ndependencies = ["httpx>=0.27"]\n')
+        recorder = _Recorder()
+        monkeypatch.setattr(dependencies.subprocess, "run", recorder)
+        findings = check_python_dependencies(tmp_path, errors=[])
+        assert recorder.calls == []
+        assert [f.id for f in findings] == ["deps-not-audited-python"]
+
+    def test_invalid_pyproject_is_reported(self, tmp_path):
+        (tmp_path / "pyproject.toml").write_text("[project\n")
+        errors = []
+        assert check_python_dependencies(tmp_path, errors=errors) == []
+        assert errors[0].startswith("pyproject.toml (dependency scan failed:")
+
+    def test_skipped_requirements_are_reported(self, tmp_path, monkeypatch):
+        body = {"dependencies": [{"name": "-e ./evil", "skip_reason": "could not deduce version"}]}
+        monkeypatch.setattr(dependencies.subprocess, "run", _Recorder(stdout=json.dumps(body), returncode=0))
+        findings = check_python_dependencies(_requirements_project(tmp_path), errors=[])
+        assert [f.id for f in findings] == ["deps-not-audited-python"]

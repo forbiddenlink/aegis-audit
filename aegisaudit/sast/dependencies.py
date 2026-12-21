@@ -11,9 +11,13 @@ the maintained, anonymous, free replacement.
 """
 
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import tomllib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -37,26 +41,87 @@ _GHSA_IN_URL = re.compile(r"GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}", re.IGNORE
 # or an unresponsive project resolution can't stall a scan indefinitely.
 _SCANNER_TIMEOUT_SEC = 120
 
+# The audited tree is untrusted (a PR branch, a third-party repo). Scanners run
+# from an empty temp directory with only these variables from the parent
+# environment, so a planted .npmrc, pip config or module in the tree cannot steer
+# them, and `${VAR}` expansion in a config file has no secrets to read. Proxy and
+# CA settings pass through because they are chosen by whoever runs aegis, not by
+# the tree.
+_ENV_PASSTHROUGH = (
+    "PATH",
+    "SYSTEMROOT",
+    "LANG",
+    "LC_ALL",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+)
 
-def _run(cmd: List[str], cwd: Path) -> Tuple[Dict[str, Any], Optional[str]]:
+# npm audit sends the lockfile to this registry. It is fixed rather than read from
+# the tree's .npmrc, which could point it at a host that collects auth headers or
+# answers "no vulnerabilities".
+NPM_REGISTRY = "https://registry.npmjs.org/"
+
+_NPM_FILES = ("package.json", "package-lock.json", "npm-shrinkwrap.json")
+
+# PEP 508 requirement pinned to one exact version: name, optional extras, `==`
+# version, optional environment marker. Anything else (ranges, wildcards, direct
+# URL references) has no single version to audit.
+_PINNED_REQUIREMENT = re.compile(
+    r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*==\s*([^\s,;*]+)\s*(?:;.*)?$"
+)
+_REQUIREMENT_NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+
+def _scanner_env(home: Path) -> Dict[str, str]:
+    env = {key: os.environ[key] for key in _ENV_PASSTHROUGH if key in os.environ}
+    env["HOME"] = str(home)
+    env["USERPROFILE"] = str(home)
+    return env
+
+
+def _failure_reason(stderr: str) -> str:
+    """The tool's error line (else its last line), so the report says why it failed."""
+    lines = [
+        line.strip()
+        for line in stderr.splitlines()
+        if line.strip() and "WARNING" not in line and not line.lstrip().startswith("npm warn")
+    ]
+    errors = [line for line in lines if "ERROR" in line or line.lower().startswith("npm error")]
+    return (errors or lines or ["no output"])[0 if errors else -1][:200]
+
+
+def _run(cmd: List[str], workdir: Path) -> Tuple[Dict[str, Any], Optional[str]]:
     """Run a scanner and return (parsed JSON, None), or ({}, reason) on failure.
 
     pip-audit and npm audit exit non-zero (1) precisely when they FIND
     vulnerabilities, and still write their full JSON report to stdout. So a
     non-zero exit is not a failure by itself; a missing tool, a timeout or
-    unparseable stdout is, and the reason is returned so a caller can tell
-    "could not scan" apart from "no vulnerabilities".
+    unparseable stdout is, and the reason is returned so the caller can report
+    the dependency scan as not assessed instead of clean.
     """
     try:
         result = subprocess.run(
-            cmd, cwd=str(cwd), capture_output=True, text=True, timeout=_SCANNER_TIMEOUT_SEC
+            cmd,
+            cwd=str(workdir),
+            env=_scanner_env(workdir),
+            capture_output=True,
+            text=True,
+            timeout=_SCANNER_TIMEOUT_SEC,
         )
     except FileNotFoundError:
         return {}, f"{cmd[0]} not found"
     except subprocess.TimeoutExpired:
         return {}, f"timed out after {_SCANNER_TIMEOUT_SEC}s"
-    if not result.stdout:
-        return {}, "no output"
+    if not result.stdout.strip():
+        return {}, _failure_reason(result.stderr)
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError:
@@ -64,6 +129,25 @@ def _run(cmd: List[str], cwd: Path) -> Tuple[Dict[str, Any], Optional[str]]:
     if not isinstance(data, dict):
         return {}, "output was not a JSON object"
     return data, None
+
+
+def _not_audited_finding(entries: List[str], location: str, ecosystem: str) -> Finding:
+    return Finding(
+        id=f"deps-not-audited-{ecosystem}",
+        severity=Severity.INFO,
+        title=f"{len(entries)} {ecosystem} dependencies were not audited",
+        description=(
+            f"These dependencies in {location} have no exact pinned version, or point "
+            f"at a URL or local path, so there is no known version to check: "
+            f"{', '.join(entries)}."
+        ),
+        url=location,
+        remediation=(
+            "Audit a fully pinned requirements file (for example, one exported from "
+            "your lockfile) to cover them."
+        ),
+        tags=["sast", "dependency", ecosystem],
+    )
 
 
 def parse_pip_audit(data: Dict[str, Any], location: str) -> List[Finding]:
@@ -137,55 +221,157 @@ def parse_npm_audit(data: Dict[str, Any], location: str) -> List[Finding]:
     return findings
 
 
-def pip_audit_command(
-    requirements_file: Optional[str], project_path: Optional[str] = None
-) -> List[str]:
-    """Build the pip-audit argv.
+def pip_audit_command(requirements_file: str) -> List[str]:
+    """Build the pip-audit argv for a pinned requirements file.
 
     Runs pip-audit through the current interpreter (``python -m pip_audit``)
-    rather than a bare ``pip-audit`` on PATH. pip-audit is a declared dependency
-    so it is installed in the same environment as aegis, but a bare argv only
-    resolves when that environment's bin directory is on PATH -- which is not
-    guaranteed when aegis is launched by absolute path or from a wrapper. The
-    module form always resolves, so a requirements.txt no longer silently
-    produces zero dependency findings.
+    rather than a bare ``pip-audit`` on PATH: pip-audit is a declared dependency,
+    but its bin directory is not guaranteed to be on PATH when aegis is launched
+    by absolute path or from a wrapper. ``-I`` keeps the working directory and
+    PYTHON* variables off the import path, so a ``pip_audit`` package planted in
+    the audited tree can never shadow the real one.
 
-    Pass a requirements file for requirements mode, or a project_path to audit a
-    project (pyproject.toml). A bare pip-audit with neither audits the current
-    interpreter's OWN environment -- the scanner's, not the target's -- so
-    project mode must always pass the path.
+    ``--no-deps --disable-pip`` checks exactly the listed versions without
+    resolving or installing anything, so no build hook from the audited project
+    or its dependencies ever runs. (pip-audit still queries OSV/PyPI over the
+    network for the advisory data itself.)
     """
-    cmd = [sys.executable, "-m", "pip_audit", "--format", "json"]
-    if requirements_file is not None:
-        # --no-deps + --disable-pip: scan exactly the pinned requirements
-        # without building a throwaway venv. (Still queries OSV/PyPI over the
-        # network for the advisory data itself.)
-        cmd += ["-r", requirements_file, "--no-deps", "--disable-pip"]
-    elif project_path is not None:
-        cmd.append(project_path)
-    return cmd
+    return [
+        sys.executable,
+        "-I",
+        "-m",
+        "pip_audit",
+        "--format",
+        "json",
+        "-r",
+        requirements_file,
+        "--no-deps",
+        "--disable-pip",
+    ]
 
 
-def check_python_dependencies(path: Path) -> List[Finding]:
-    if (path / "requirements.txt").exists():
-        cmd = pip_audit_command("requirements.txt")
+def pyproject_requirements(pyproject: Path) -> Tuple[List[str], List[str]]:
+    """Split [project.dependencies] into (exactly pinned, not auditable).
+
+    Only exact `==` pins have a known version. Ranges, wildcards and direct URL
+    or path references are returned by name as not auditable; they are never
+    handed to a resolver, which would download and build them.
+    """
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    project = data.get("project")
+    deps = project.get("dependencies", []) if isinstance(project, dict) else []
+    pinned: List[str] = []
+    unaudited: List[str] = []
+    for dep in deps if isinstance(deps, list) else []:
+        if not isinstance(dep, str):
+            continue
+        match = _PINNED_REQUIREMENT.match(dep)
+        if match and "@" not in dep:
+            pinned.append(f"{match.group(1)}=={match.group(2)}")
+        else:
+            name = _REQUIREMENT_NAME.match(dep)
+            unaudited.append(name.group(1) if name else dep.strip())
+    return pinned, unaudited
+
+
+def check_python_dependencies(path: Path, errors: Optional[List[str]] = None) -> List[Finding]:
+    """Audit requirements.txt, or the pinned [project.dependencies] of pyproject.toml.
+
+    A scan that could not run is appended to ``errors`` (reported as a failed
+    target, which trips the gate) rather than read as "no vulnerabilities".
+    """
+    if (path / "requirements.txt").is_file():
         location = "requirements.txt"
-    elif (path / "pyproject.toml").exists():
-        # Audit the project at `path`, not the scanner's own environment. If
-        # pip-audit cannot resolve the project it degrades to zero findings,
-        # which is honest ("couldn't scan this project") rather than reporting
-        # the runner's dependency vulnerabilities as if they were the target's.
-        cmd = pip_audit_command(None, project_path=".")
+    elif (path / "pyproject.toml").is_file():
         location = "pyproject.toml"
     else:
         return []
 
-    data, _error = _run(cmd, path)
-    return parse_pip_audit(data, location)
+    findings: List[Finding] = []
+    with tempfile.TemporaryDirectory(prefix="aegis-pip-audit-") as tmp:
+        workdir = Path(tmp)
+        if location == "requirements.txt":
+            requirements = str((path / "requirements.txt").resolve())
+        else:
+            try:
+                pinned, unaudited = pyproject_requirements(path / "pyproject.toml")
+            except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+                if errors is not None:
+                    errors.append(f"{location} (dependency scan failed: {exc})")
+                return []
+            if unaudited:
+                findings.append(_not_audited_finding(unaudited, location, "python"))
+            if not pinned:
+                return findings
+            (workdir / "requirements.txt").write_text("\n".join(pinned) + "\n", encoding="utf-8")
+            requirements = str(workdir / "requirements.txt")
+
+        data, error = _run(pip_audit_command(requirements), workdir)
+
+    if error is not None:
+        if errors is not None:
+            errors.append(f"{location} (pip-audit failed: {error})")
+        return findings
+
+    skipped = [
+        str(dep.get("name", "unknown"))
+        for dep in data.get("dependencies", [])
+        if isinstance(dep, dict) and dep.get("skip_reason")
+    ]
+    if skipped:
+        findings.append(_not_audited_finding(skipped, location, "python"))
+    return findings + parse_pip_audit(data, location)
 
 
-def check_node_dependencies(path: Path) -> List[Finding]:
-    if not (path / "package.json").exists():
+def npm_audit_command(userconfig: str, globalconfig: str) -> List[str]:
+    """Build the npm audit argv with every config source pinned.
+
+    The audited tree's .npmrc is never read (npm runs on copies of the manifest
+    and lockfile in an empty directory), and the user and global config point at
+    empty files (npm refuses one file for both), so the registry, proxy and auth
+    settings are ours.
+    """
+    return [
+        "npm",
+        "audit",
+        "--json",
+        "--registry",
+        NPM_REGISTRY,
+        "--userconfig",
+        userconfig,
+        "--globalconfig",
+        globalconfig,
+        "--ignore-scripts",
+    ]
+
+
+def check_node_dependencies(path: Path, errors: Optional[List[str]] = None) -> List[Finding]:
+    """Audit package.json via its lockfile, reporting a scan that could not run."""
+    if not (path / "package.json").is_file():
         return []
-    data, _error = _run(["npm", "audit", "--json"], path)
+
+    with tempfile.TemporaryDirectory(prefix="aegis-npm-audit-") as tmp:
+        workdir = Path(tmp)
+        for name in _NPM_FILES:
+            source = path / name
+            # A symlinked manifest could point anywhere on the host; only copy
+            # regular files.
+            if source.is_file() and not source.is_symlink():
+                shutil.copyfile(source, workdir / name)
+        userconfig = workdir / ".empty-user-npmrc"
+        globalconfig = workdir / ".empty-global-npmrc"
+        userconfig.write_text("", encoding="utf-8")
+        globalconfig.write_text("", encoding="utf-8")
+        data, error = _run(npm_audit_command(str(userconfig), str(globalconfig)), workdir)
+
+    # npm reports problems it understood (no lockfile, registry error) as JSON
+    # with an "error" object and no vulnerabilities.
+    npm_error = data.get("error")
+    if error is None and isinstance(npm_error, dict):
+        error = str(npm_error.get("summary") or npm_error.get("code") or "npm audit error")
+        error = error.splitlines()[0][:200] if error else "npm audit error"
+    if error is not None:
+        if errors is not None:
+            errors.append(f"package.json (npm audit failed: {error})")
+        return []
     return parse_npm_audit(data, "package.json")
