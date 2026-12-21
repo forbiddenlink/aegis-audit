@@ -23,8 +23,8 @@ class SASTScanner:
         ignore_rules = IgnoreRules.from_root(root_path)
 
         # 1. Dependency Checks (Root level primarily)
-        all_findings.extend(check_python_dependencies(root_path))
-        all_findings.extend(check_node_dependencies(root_path))
+        all_findings.extend(check_python_dependencies(root_path, errors=failed_files))
+        all_findings.extend(check_node_dependencies(root_path, errors=failed_files))
 
         # 2. Walk files
         for root, dirs, files in os.walk(root_path):
