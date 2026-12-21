@@ -384,6 +384,19 @@ class TestRequirementsTxtIsParsedNotFollowed:
         assert unaudited == ["httpx", "evil", "line 7 (-r)", "line 8 (-e)", "line 9 (--index-url)"]
         assert invalid == [10]
 
+    def test_comment_with_trailing_backslash_does_not_hide_the_next_line(self):
+        pinned, _, invalid = requirements_txt_entries("# note \\\nrequests==2.19.1\n")
+        assert pinned == ["requests==2.19.1"]
+        assert invalid == []
+
+    def test_trailing_continuation_at_end_of_file_is_kept(self):
+        pinned, _, _ = requirements_txt_entries("jinja2==2.10 \\")
+        assert pinned == ["jinja2==2.10"]
+
+    def test_unknown_option_text_is_not_echoed(self):
+        _, unaudited, _ = requirements_txt_entries("--<script>x</script>\n")
+        assert unaudited == ["line 1 (option)"]
+
     def test_only_pins_reach_pip_audit_and_nothing_is_echoed(self, tmp_path, monkeypatch):
         (tmp_path / "requirements.txt").write_text(self.TEXT)
         seen = {}

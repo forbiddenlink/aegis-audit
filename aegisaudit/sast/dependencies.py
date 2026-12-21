@@ -272,6 +272,62 @@ def pyproject_requirements(pyproject: Path) -> Tuple[List[str], List[str]]:
     return pinned, unaudited
 
 
+_PIP_OPTIONS = {
+    opt: opt
+    for opt in (
+        "-r",
+        "--requirement",
+        "-c",
+        "--constraint",
+        "-e",
+        "--editable",
+        "-i",
+        "--index-url",
+        "--extra-index-url",
+        "--no-index",
+        "-f",
+        "--find-links",
+        "--pre",
+        "--prefer-binary",
+        "--only-binary",
+        "--no-binary",
+        "--require-hashes",
+        "--trusted-host",
+        "--use-feature",
+    )
+}
+_COMMENT_LINE = re.compile(r"^\s*#")
+
+
+def _join_requirement_lines(text: str) -> List[Tuple[int, str]]:
+    """Join backslash continuations exactly as pip's req_file.join_lines does.
+
+    A comment line never continues and ends any continuation in progress, so a
+    "# note \\" line cannot swallow the requirement after it. A trailing
+    continuation at end of file is kept, not dropped.
+    """
+    joined: List[Tuple[int, str]] = []
+    pending: List[str] = []
+    first = 0
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.endswith("\\") or _COMMENT_LINE.match(line):
+            if _COMMENT_LINE.match(line):
+                line = " " + line
+            if pending:
+                pending.append(line)
+                joined.append((first, "".join(pending)))
+                pending = []
+            else:
+                joined.append((number, line))
+        else:
+            if not pending:
+                first = number
+            pending.append(line.strip("\\"))
+    if pending:
+        joined.append((first, "".join(pending)))
+    return joined
+
+
 def requirements_txt_entries(text: str) -> Tuple[List[str], List[str], List[int]]:
     """Split a requirements file into (exactly pinned, not auditable, invalid line numbers).
 
@@ -284,21 +340,14 @@ def requirements_txt_entries(text: str) -> Tuple[List[str], List[str], List[int]
     pinned: List[str] = []
     unaudited: List[str] = []
     invalid: List[int] = []
-    logical = ""
-    start = 0
-    for number, raw in enumerate(text.splitlines(), start=1):
-        if not logical:
-            start = number
-        if raw.endswith("\\"):
-            logical += raw[:-1] + " "
-            continue
-        line = re.sub(r"(^|\s)#.*$", "", logical + raw).strip()
-        logical = ""
+    for start, line in _join_requirement_lines(text):
+        line = re.sub(r"(^|\s)#.*$", "", line).strip()
         if not line:
             continue
         if line.startswith("-"):
-            option = re.split(r"[\s=]", line, maxsplit=1)[0]
-            unaudited.append(f"line {start} ({option})")
+            # Report the option by a fixed label, never by its text from the file.
+            token = re.split(r"[\s=]", line, maxsplit=1)[0]
+            unaudited.append(f"line {start} ({_PIP_OPTIONS.get(token, 'option')})")
             continue
         # Per-requirement options such as --hash=sha256:... follow the requirement.
         line = re.split(r"\s+--", line, maxsplit=1)[0].strip()
