@@ -15,7 +15,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from aegisaudit.models import Finding, Severity
 
@@ -38,27 +38,32 @@ _GHSA_IN_URL = re.compile(r"GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}", re.IGNORE
 _SCANNER_TIMEOUT_SEC = 120
 
 
-def _run(cmd: List[str], cwd: Path) -> Dict[str, Any]:
-    """Run a scanner and return its parsed JSON, or {} if it could not run.
+def _run(cmd: List[str], cwd: Path) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Run a scanner and return (parsed JSON, None), or ({}, reason) on failure.
 
     pip-audit and npm audit exit non-zero (1) precisely when they FIND
     vulnerabilities, and still write their full JSON report to stdout. So a
-    non-zero exit is not a failure -- only unparseable stdout (tool absent,
-    crashed, timed out, network error) is, and that degrades to an empty result.
+    non-zero exit is not a failure by itself; a missing tool, a timeout or
+    unparseable stdout is, and the reason is returned so a caller can tell
+    "could not scan" apart from "no vulnerabilities".
     """
     try:
         result = subprocess.run(
             cmd, cwd=str(cwd), capture_output=True, text=True, timeout=_SCANNER_TIMEOUT_SEC
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return {}
+    except FileNotFoundError:
+        return {}, f"{cmd[0]} not found"
+    except subprocess.TimeoutExpired:
+        return {}, f"timed out after {_SCANNER_TIMEOUT_SEC}s"
     if not result.stdout:
-        return {}
+        return {}, "no output"
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError:
-        return {}
-    return data if isinstance(data, dict) else {}
+        return {}, "output was not valid JSON"
+    if not isinstance(data, dict):
+        return {}, "output was not a JSON object"
+    return data, None
 
 
 def parse_pip_audit(data: Dict[str, Any], location: str) -> List[Finding]:
@@ -175,10 +180,12 @@ def check_python_dependencies(path: Path) -> List[Finding]:
     else:
         return []
 
-    return parse_pip_audit(_run(cmd, path), location)
+    data, _error = _run(cmd, path)
+    return parse_pip_audit(data, location)
 
 
 def check_node_dependencies(path: Path) -> List[Finding]:
     if not (path / "package.json").exists():
         return []
-    return parse_npm_audit(_run(["npm", "audit", "--json"], path), "package.json")
+    data, _error = _run(["npm", "audit", "--json"], path)
+    return parse_npm_audit(data, "package.json")
