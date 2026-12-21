@@ -78,6 +78,13 @@ _PINNED_REQUIREMENT = re.compile(
     r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*==\s*([^\s,;*]+)\s*(?:;.*)?$"
 )
 _REQUIREMENT_NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+_SPECIFIER = r"(?:===|==|~=|!=|<=|>=|<|>)\s*[^\s,;]+"
+# Any PEP 508 requirement line: name, optional extras, then a specifier list or
+# a direct `@ url` reference, then an optional environment marker.
+_REQUIREMENT_LINE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\s*(?:\[[^\]]*\])?\s*"
+    r"(?:@\s*\S+|" + _SPECIFIER + r"(?:\s*,\s*" + _SPECIFIER + r")*)?\s*(?:;.*)?$"
+)
 
 
 def _scanner_env(home: Path) -> Dict[str, str]:
@@ -85,17 +92,6 @@ def _scanner_env(home: Path) -> Dict[str, str]:
     env["HOME"] = str(home)
     env["USERPROFILE"] = str(home)
     return env
-
-
-def _failure_reason(stderr: str) -> str:
-    """The tool's error line (else its last line), so the report says why it failed."""
-    lines = [
-        line.strip()
-        for line in stderr.splitlines()
-        if line.strip() and "WARNING" not in line and not line.lstrip().startswith("npm warn")
-    ]
-    errors = [line for line in lines if "ERROR" in line or line.lower().startswith("npm error")]
-    return (errors or lines or ["no output"])[0 if errors else -1][:200]
 
 
 def _run(cmd: List[str], workdir: Path) -> Tuple[Dict[str, Any], Optional[str]]:
@@ -121,7 +117,9 @@ def _run(cmd: List[str], workdir: Path) -> Tuple[Dict[str, Any], Optional[str]]:
     except subprocess.TimeoutExpired:
         return {}, f"timed out after {_SCANNER_TIMEOUT_SEC}s"
     if not result.stdout.strip():
-        return {}, _failure_reason(result.stderr)
+        # stderr is deliberately not reported: pip-audit quotes the offending
+        # input line there, and that input is untrusted.
+        return {}, f"exited {result.returncode} with no output"
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError:
@@ -274,6 +272,48 @@ def pyproject_requirements(pyproject: Path) -> Tuple[List[str], List[str]]:
     return pinned, unaudited
 
 
+def requirements_txt_entries(text: str) -> Tuple[List[str], List[str], List[int]]:
+    """Split a requirements file into (exactly pinned, not auditable, invalid line numbers).
+
+    The file is parsed here rather than handed to pip-audit, so option lines
+    (``-r``/``-c`` includes, ``-e``, index URLs) are never followed, and nothing
+    from the file is echoed back through a tool's error output. Option lines and
+    unpinned or direct-reference requirements are reported as not auditable by
+    line number or package name only.
+    """
+    pinned: List[str] = []
+    unaudited: List[str] = []
+    invalid: List[int] = []
+    logical = ""
+    start = 0
+    for number, raw in enumerate(text.splitlines(), start=1):
+        if not logical:
+            start = number
+        if raw.endswith("\\"):
+            logical += raw[:-1] + " "
+            continue
+        line = re.sub(r"(^|\s)#.*$", "", logical + raw).strip()
+        logical = ""
+        if not line:
+            continue
+        if line.startswith("-"):
+            option = re.split(r"[\s=]", line, maxsplit=1)[0]
+            unaudited.append(f"line {start} ({option})")
+            continue
+        # Per-requirement options such as --hash=sha256:... follow the requirement.
+        line = re.split(r"\s+--", line, maxsplit=1)[0].strip()
+        if not _REQUIREMENT_LINE.match(line):
+            invalid.append(start)
+            continue
+        match = _PINNED_REQUIREMENT.match(line)
+        if match and "@" not in line:
+            pinned.append(f"{match.group(1)}=={match.group(2)}")
+        else:
+            name = _REQUIREMENT_NAME.match(line)
+            unaudited.append(name.group(1) if name else f"line {start}")
+    return pinned, unaudited, invalid
+
+
 def check_python_dependencies(path: Path, errors: Optional[List[str]] = None) -> List[Finding]:
     """Audit requirements.txt, or the pinned [project.dependencies] of pyproject.toml.
 
@@ -287,25 +327,38 @@ def check_python_dependencies(path: Path, errors: Optional[List[str]] = None) ->
     else:
         return []
 
+    manifest = path / location
+    # A symlinked manifest could point at any file on the host; never read it.
+    if manifest.is_symlink():
+        if errors is not None:
+            errors.append(f"{location} (symlink, not scanned)")
+        return []
+
     findings: List[Finding] = []
+    try:
+        if location == "requirements.txt":
+            pinned, unaudited, invalid = requirements_txt_entries(
+                manifest.read_text(encoding="utf-8")
+            )
+        else:
+            pinned, unaudited = pyproject_requirements(manifest)
+            invalid = []
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        if errors is not None:
+            errors.append(f"{location} (dependency scan failed: {type(exc).__name__})")
+        return []
+    if invalid and errors is not None:
+        lines = ", ".join(str(n) for n in invalid)
+        errors.append(f"{location} (not a valid requirement at line {lines})")
+    if unaudited:
+        findings.append(_not_audited_finding(unaudited, location, "python"))
+    if not pinned:
+        return findings
+
     with tempfile.TemporaryDirectory(prefix="aegis-pip-audit-") as tmp:
         workdir = Path(tmp)
-        if location == "requirements.txt":
-            requirements = str((path / "requirements.txt").resolve())
-        else:
-            try:
-                pinned, unaudited = pyproject_requirements(path / "pyproject.toml")
-            except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-                if errors is not None:
-                    errors.append(f"{location} (dependency scan failed: {exc})")
-                return []
-            if unaudited:
-                findings.append(_not_audited_finding(unaudited, location, "python"))
-            if not pinned:
-                return findings
-            (workdir / "requirements.txt").write_text("\n".join(pinned) + "\n", encoding="utf-8")
-            requirements = str(workdir / "requirements.txt")
-
+        (workdir / "requirements.txt").write_text("\n".join(pinned) + "\n", encoding="utf-8")
+        requirements = str(workdir / "requirements.txt")
         data, error = _run(pip_audit_command(requirements), workdir)
 
     if error is not None:

@@ -18,6 +18,7 @@ import pytest
 
 from aegisaudit.sast import dependencies
 from aegisaudit.sast.dependencies import (
+    requirements_txt_entries,
     NPM_REGISTRY,
     check_node_dependencies,
     check_python_dependencies,
@@ -214,22 +215,13 @@ class TestScanFailureIsNotClean:
         assert check_python_dependencies(_requirements_project(tmp_path), errors=errors) == []
         assert len(errors) == 1 and errors[0].startswith("requirements.txt (pip-audit failed:")
 
-    def test_failure_reason_names_the_tool_error(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(
-            dependencies.subprocess,
-            "run",
-            _Recorder(stderr="WARNING:x:noise\nERROR:pip_audit._cli:requirement httpx is not pinned\n", returncode=1),
-        )
-        errors = []
-        check_python_dependencies(_requirements_project(tmp_path), errors=errors)
-        assert "httpx is not pinned" in errors[0]
-
-    def test_failure_reason_prefers_the_error_line_over_a_trailing_caret(self, tmp_path, monkeypatch):
-        stderr = "ERROR:pip_audit._cli:invalid specifier at line 2\n    this is not a requirement\n         ^\n"
+    def test_tool_stderr_never_reaches_the_report(self, tmp_path, monkeypatch):
+        """pip-audit quotes the offending input line in stderr; the input is untrusted."""
+        stderr = "ERROR:pip_audit._cli:invalid specifier: SECRET-CONTENT\n"
         monkeypatch.setattr(dependencies.subprocess, "run", _Recorder(stderr=stderr, returncode=1))
         errors = []
         check_python_dependencies(_requirements_project(tmp_path), errors=errors)
-        assert "invalid specifier at line 2" in errors[0]
+        assert errors == ["requirements.txt (pip-audit failed: exited 1 with no output)"]
 
     def test_npm_json_error_is_reported(self, tmp_path, monkeypatch):
         (tmp_path / "package.json").write_text("{}")
@@ -340,7 +332,59 @@ dependencies = [
         assert errors[0].startswith("pyproject.toml (dependency scan failed:")
 
     def test_skipped_requirements_are_reported(self, tmp_path, monkeypatch):
-        body = {"dependencies": [{"name": "-e ./evil", "skip_reason": "could not deduce version"}]}
+        body = {"dependencies": [{"name": "odd", "skip_reason": "could not deduce version"}]}
         monkeypatch.setattr(dependencies.subprocess, "run", _Recorder(stdout=json.dumps(body), returncode=0))
         findings = check_python_dependencies(_requirements_project(tmp_path), errors=[])
         assert [f.id for f in findings] == ["deps-not-audited-python"]
+
+
+class TestRequirementsTxtIsParsedNotFollowed:
+    TEXT = (
+        "# comment\n"
+        "jinja2==2.10  # pinned\n"
+        "rich[jupyter]==13.0.0 ; python_version >= '3.8' \\\n"
+        "    --hash=sha256:abc\n"
+        "httpx>=0.27,<1\n"
+        "evil @ file:///tmp/evil\n"
+        "-r /etc/other.txt\n"
+        "-e ./local\n"
+        "--index-url https://example.invalid/simple\n"
+        "this is not a requirement\n"
+    )
+
+    def test_splits_pins_options_and_invalid_lines(self):
+        pinned, unaudited, invalid = requirements_txt_entries(self.TEXT)
+        assert pinned == ["jinja2==2.10", "rich==13.0.0"]
+        assert unaudited == ["httpx", "evil", "line 7 (-r)", "line 8 (-e)", "line 9 (--index-url)"]
+        assert invalid == [10]
+
+    def test_only_pins_reach_pip_audit_and_nothing_is_echoed(self, tmp_path, monkeypatch):
+        (tmp_path / "requirements.txt").write_text(self.TEXT)
+        seen = {}
+
+        def fake_run(cmd, cwd=None, env=None, **kwargs):
+            requirements = Path(cmd[cmd.index("-r") + 1])
+            assert requirements.parent == Path(cwd)
+            seen["requirements"] = requirements.read_text()
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"dependencies": []}), "")
+
+        monkeypatch.setattr(dependencies.subprocess, "run", fake_run)
+        errors = []
+        findings = check_python_dependencies(tmp_path, errors=errors)
+        assert seen["requirements"] == "jinja2==2.10\nrich==13.0.0\n"
+        assert errors == ["requirements.txt (not a valid requirement at line 10)"]
+        assert "/etc/other.txt" not in findings[0].description
+        assert "not a requirement" not in " ".join(errors)
+
+    def test_symlinked_manifest_is_never_read(self, tmp_path, monkeypatch):
+        outside = tmp_path / "host-file"
+        outside.write_text("this is host content\n")
+        project = tmp_path / "proj"
+        project.mkdir()
+        (project / "requirements.txt").symlink_to(outside)
+        recorder = _Recorder()
+        monkeypatch.setattr(dependencies.subprocess, "run", recorder)
+        errors = []
+        assert check_python_dependencies(project, errors=errors) == []
+        assert errors == ["requirements.txt (symlink, not scanned)"]
+        assert recorder.calls == []
