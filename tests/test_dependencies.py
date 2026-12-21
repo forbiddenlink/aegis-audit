@@ -186,7 +186,14 @@ class _Recorder:
         self.calls = []
 
     def __call__(self, cmd, cwd=None, env=None, **kwargs):
-        self.calls.append({"cmd": cmd, "cwd": cwd, "env": env, "files": sorted(p.name for p in Path(cwd).iterdir())})
+        self.calls.append(
+            {
+                "cmd": cmd,
+                "cwd": cwd,
+                "env": env,
+                "files": sorted(p.name for p in Path(cwd).iterdir()),
+            }
+        )
         if self.exc is not None:
             raise self.exc
         return subprocess.CompletedProcess(cmd, self.returncode, self.stdout, self.stderr)
@@ -205,7 +212,11 @@ class TestScanFailureIsNotClean:
         [
             _Recorder(exc=FileNotFoundError()),
             _Recorder(exc=subprocess.TimeoutExpired(cmd="pip-audit", timeout=120)),
-            _Recorder(stdout="", stderr="ERROR:pip_audit._cli:requirement httpx is not pinned", returncode=1),
+            _Recorder(
+                stdout="",
+                stderr="ERROR:pip_audit._cli:requirement httpx is not pinned",
+                returncode=1,
+            ),
             _Recorder(stdout="not json", returncode=1),
         ],
     )
@@ -225,16 +236,24 @@ class TestScanFailureIsNotClean:
 
     def test_npm_json_error_is_reported(self, tmp_path, monkeypatch):
         (tmp_path / "package.json").write_text("{}")
-        body = {"error": {"code": "ENOLOCK", "summary": "This command requires an existing lockfile."}}
-        monkeypatch.setattr(dependencies.subprocess, "run", _Recorder(stdout=json.dumps(body), returncode=1))
+        body = {
+            "error": {"code": "ENOLOCK", "summary": "This command requires an existing lockfile."}
+        }
+        monkeypatch.setattr(
+            dependencies.subprocess, "run", _Recorder(stdout=json.dumps(body), returncode=1)
+        )
         errors = []
         assert check_node_dependencies(tmp_path, errors=errors) == []
-        assert errors == ["package.json (npm audit failed: This command requires an existing lockfile.)"]
+        assert errors == [
+            "package.json (npm audit failed: This command requires an existing lockfile.)"
+        ]
 
     def test_failed_dependency_scan_becomes_a_failed_target(self, tmp_path, monkeypatch):
         monkeypatch.setattr(dependencies.subprocess, "run", _Recorder(exc=FileNotFoundError()))
         result = SASTScanner().scan(_requirements_project(tmp_path))
-        assert any(t.startswith("requirements.txt (pip-audit failed:") for t in result.failed_targets)
+        assert any(
+            t.startswith("requirements.txt (pip-audit failed:") for t in result.failed_targets
+        )
 
 
 class TestUntrustedTreeCannotSteerScanners:
@@ -264,7 +283,10 @@ class TestUntrustedTreeCannotSteerScanners:
         cmd = call["cmd"]
         assert cmd[cmd.index("--registry") + 1] == NPM_REGISTRY
         assert "--ignore-scripts" in cmd
-        userconfig, globalconfig = cmd[cmd.index("--userconfig") + 1], cmd[cmd.index("--globalconfig") + 1]
+        userconfig, globalconfig = (
+            cmd[cmd.index("--userconfig") + 1],
+            cmd[cmd.index("--globalconfig") + 1],
+        )
         assert userconfig != globalconfig
         assert Path(userconfig).parent == Path(call["cwd"]) == Path(globalconfig).parent
         assert "AEGIS_TEST_SECRET" not in call["env"]
@@ -318,7 +340,9 @@ dependencies = [
         assert "evil" in findings[0].description
 
     def test_unpinned_only_project_runs_no_tool(self, tmp_path, monkeypatch):
-        (tmp_path / "pyproject.toml").write_text('[project]\nname = "x"\ndependencies = ["httpx>=0.27"]\n')
+        (tmp_path / "pyproject.toml").write_text(
+            '[project]\nname = "x"\ndependencies = ["httpx>=0.27"]\n'
+        )
         recorder = _Recorder()
         monkeypatch.setattr(dependencies.subprocess, "run", recorder)
         findings = check_python_dependencies(tmp_path, errors=[])
@@ -333,7 +357,9 @@ dependencies = [
 
     def test_skipped_requirements_are_reported(self, tmp_path, monkeypatch):
         body = {"dependencies": [{"name": "odd", "skip_reason": "could not deduce version"}]}
-        monkeypatch.setattr(dependencies.subprocess, "run", _Recorder(stdout=json.dumps(body), returncode=0))
+        monkeypatch.setattr(
+            dependencies.subprocess, "run", _Recorder(stdout=json.dumps(body), returncode=0)
+        )
         findings = check_python_dependencies(_requirements_project(tmp_path), errors=[])
         assert [f.id for f in findings] == ["deps-not-audited-python"]
 
