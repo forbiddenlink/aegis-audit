@@ -9,7 +9,7 @@ def check_security_txt(artifact: ScanArtifact, config: AegisConfig) -> List[Find
     Checks are pure functions of one artifact, so this only fires for a
     security.txt target. `--probe` now expands every target with
     `/.well-known/security.txt`, so the common "file entirely missing" case is
-    reachable: a 4xx/5xx there is reported as a missing file rather than an
+    reachable: a 4xx/5xx or an HTML page there is reported as a missing file rather than an
     invalid one.
     """
     findings: List[Finding] = []
@@ -17,7 +17,8 @@ def check_security_txt(artifact: ScanArtifact, config: AegisConfig) -> List[Find
     if not artifact.url.endswith("security.txt"):
         return findings
 
-    if artifact.status_code >= 400:
+    if artifact.status_code >= 400 or artifact.body_is_markup:
+        served = "an HTML page" if artifact.status_code < 400 else "an error"
         findings.append(
             Finding(
                 id="sectxt-missing",
@@ -26,7 +27,7 @@ def check_security_txt(artifact: ScanArtifact, config: AegisConfig) -> List[Find
                 description=(
                     "No RFC 9116 security.txt was served at "
                     "/.well-known/security.txt "
-                    f"(HTTP {artifact.status_code})."
+                    f"(HTTP {artifact.status_code}, {served})."
                 ),
                 url=artifact.url,
                 remediation="Publish /.well-known/security.txt with Contact and Expires fields.",
