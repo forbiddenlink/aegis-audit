@@ -2,7 +2,10 @@
 
 import time
 
+import pytest
+
 from aegisaudit.checks.cookies import check_cookies
+from aegisaudit.checks.exposure import check_exposure
 from aegisaudit.checks.headers import check_headers
 from aegisaudit.checks.javascript import check_javascript
 from aegisaudit.checks.secrets import check_secrets
@@ -77,6 +80,30 @@ def test_security_txt_missing_is_reported():
     art = _artifact(url="https://example.com/.well-known/security.txt", status_code=404)
     ids = {f.id for f in check_security_txt(art, CFG)}
     assert ids == {"sectxt-missing"}
+
+
+# --- FUNC-6: a catch-all page sent with 200 is not an exposed file ----------
+CATCH_ALL_PAGE = '<!doctype html>\n<html lang="en">\n<script>\nmode = "app";\n</script>\n</html>\n'
+
+
+def test_catch_all_page_is_not_an_exposed_env_file():
+    art = _artifact(url="https://example.com/.env", body_snippet=CATCH_ALL_PAGE)
+    assert check_exposure(art, CFG) == []
+
+
+@pytest.mark.parametrize("content_type", ["text/plain", "text/html", ""])
+def test_real_env_file_is_reported_whatever_its_content_type(content_type):
+    art = _artifact(
+        url="https://example.com/.env",
+        body_snippet="# settings\nexport APP_MODE=live\n",
+        content_type=content_type,
+    )
+    assert [f.id for f in check_exposure(art, CFG)] == ["conf-env-exposed"]
+
+
+def test_catch_all_page_counts_as_a_missing_security_txt():
+    art = _artifact(url="https://example.com/.well-known/security.txt", body_snippet=CATCH_ALL_PAGE)
+    assert {f.id for f in check_security_txt(art, CFG)} == {"sectxt-missing"}
 
 
 # --- ReDoS: email regex stays fast on an adversarial body -------------------

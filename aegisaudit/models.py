@@ -64,6 +64,14 @@ class ScanArtifact(BaseModel):
     request_origin: Optional[str] = None
     timestamp: datetime = Field(default_factory=datetime.now)
 
+    @property
+    def body_is_markup(self) -> bool:
+        """Whether the body is HTML or XML, such as a catch-all page sent with 200.
+
+        Judged from the body, because some servers label unknown files text/html.
+        """
+        return self.body_snippet.lstrip("\ufeff \t\r\n").startswith("<")
+
 
 class ScanSummary(BaseModel):
     counts_by_severity: Dict[str, int] = Field(default_factory=dict)
