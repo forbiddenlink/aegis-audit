@@ -1,4 +1,5 @@
 import pytest
+from aegisaudit.sast import dependencies
 from aegisaudit.sast.scanner import SASTScanner
 from aegisaudit.models import Severity
 
@@ -156,52 +157,66 @@ def process_data(data):
 
 
 class TestDependencyScanning:
-    """Tests for dependency vulnerability scanning."""
+    """The scanner runs the right tool and reports exactly what it found."""
 
-    def test_python_requirements_scanning(self, scanner, temp_project):
-        """Should check Python dependencies if requirements.txt exists."""
-        req_file = temp_project / "requirements.txt"
-        req_file.write_text("""
-# This would normally trigger safety check
-# For testing, we just verify the file is picked up
-requests==2.25.0
-flask==1.0.0
-""")
+    @pytest.fixture
+    def commands(self, monkeypatch):
+        """Replace the external tools with recorded reports."""
+        calls = []
+        pip_report = {
+            "dependencies": [
+                {
+                    "name": "flask",
+                    "version": "1.0.0",
+                    "vulns": [{"id": "PYSEC-1", "aliases": [], "fix_versions": ["2.0"]}],
+                }
+            ]
+        }
+        npm_report = {
+            "vulnerabilities": {
+                "express": {"via": [{"title": "Bad", "severity": "high", "source": 7, "url": ""}]}
+            }
+        }
 
-        results = scanner.scan(temp_project)
-        # Dependency scanning may or may not find issues depending on safety DB
-        # Just verify it runs without crashing
-        assert isinstance(results.findings, list)
+        def fake_run(cmd, workdir):
+            calls.append(cmd)
+            return (npm_report if "npm" in cmd[0] else pip_report), None
 
-    def test_pyproject_toml_scanning(self, scanner, temp_project):
-        """Should check Python dependencies from pyproject.toml."""
-        pyproject = temp_project / "pyproject.toml"
-        pyproject.write_text("""
-[project]
-name = "test-project"
-dependencies = [
-    "requests>=2.25.0",
-]
-""")
+        monkeypatch.setattr(dependencies, "_run", fake_run)
+        return calls
 
-        results = scanner.scan(temp_project)
-        assert isinstance(results.findings, list)
+    @staticmethod
+    def _vulnerabilities(results):
+        return [f.id for f in results.findings if f.id.startswith("vuln-")]
 
-    def test_package_json_scanning(self, scanner, temp_project):
-        """Should check Node.js dependencies if package.json exists."""
-        package_json = temp_project / "package.json"
-        package_json.write_text("""
-{
-  "name": "test-app",
-  "dependencies": {
-    "express": "^4.0.0"
-  }
-}
-""")
+    def test_python_requirements_scanning(self, scanner, temp_project, commands):
+        """Should report vulnerable packages from requirements.txt."""
+        (temp_project / "requirements.txt").write_text("requests==2.25.0\nflask==1.0.0\n")
 
         results = scanner.scan(temp_project)
-        # npm audit runs if npm is available
-        assert isinstance(results.findings, list)
+        assert len(commands) == 1
+        assert self._vulnerabilities(results) == ["vuln-pypi-flask-PYSEC-1"]
+
+    def test_pyproject_toml_scanning(self, scanner, temp_project, commands):
+        """Should report vulnerable packages from pyproject.toml."""
+        (temp_project / "pyproject.toml").write_text(
+            '[project]\nname = "test-project"\ndependencies = ["flask==1.0.0"]\n'
+        )
+
+        results = scanner.scan(temp_project)
+        assert len(commands) == 1
+        assert self._vulnerabilities(results) == ["vuln-pypi-flask-PYSEC-1"]
+
+    def test_package_json_scanning(self, scanner, temp_project, commands):
+        """Should report vulnerable packages from package.json."""
+        (temp_project / "package.json").write_text(
+            '{"name": "test-app", "dependencies": {"express": "^4.0.0"}}'
+        )
+        (temp_project / "package-lock.json").write_text('{"lockfileVersion": 3}')
+
+        results = scanner.scan(temp_project)
+        assert len(commands) == 1
+        assert self._vulnerabilities(results) == ["vuln-npm-express-7"]
 
 
 class TestFileFiltering:
